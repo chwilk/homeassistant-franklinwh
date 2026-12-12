@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import logging
+import time
 
 import franklinwh
 import httpx
@@ -40,6 +41,11 @@ from homeassistant.helpers.update_coordinator import (
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_UPDATE_INTERVAL = 30
 FETCH_TIMEOUT = 30
+DEFAULT_STALE_DATA_MAX_AGE = timedelta(minutes=10)
+# The FranklinWH cloud relays each stats request to the gateway, which often
+# takes longer than httpx's 5 second default. Keep below FETCH_TIMEOUT, which
+# bounds a whole get_stats() attempt.
+HTTP_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 
 PLATFORM_SCHEMA = SENSOR_PLATFORM_SCHEMA.extend(
     {
@@ -52,6 +58,9 @@ PLATFORM_SCHEMA = SENSOR_PLATFORM_SCHEMA.extend(
             "update_interval", default=DEFAULT_UPDATE_INTERVAL
         ): cv.time_period,
         vol.Optional("tolerate_stale_data", default=False): cv.boolean,
+        vol.Optional(
+            "stale_data_max_age", default=DEFAULT_STALE_DATA_MAX_AGE
+        ): cv.time_period,
     }
 )
 
@@ -62,14 +71,20 @@ class StaleDataCache:
     def __init__(self) -> None:
         """Empty cache."""
         self.last_data: franklinwh.Stats | None = None
+        self.stored_at: float = 0.0
 
     def store(self, data: franklinwh.Stats) -> None:
         """Cache data fetch."""
         self.last_data = data
+        self.stored_at = time.monotonic()
 
     def is_populated(self) -> bool:
         """Is cache populated?"""
         return self.last_data is not None
+
+    def age(self) -> timedelta:
+        """Time since the cached data was fetched."""
+        return timedelta(seconds=time.monotonic() - self.stored_at)
 
     def data(self) -> franklinwh.Stats:
         """Retrieve cached data."""
@@ -118,7 +133,11 @@ async def async_setup_platform(
         # pylint: enable=no-name-in-module,import-outside-toplevel
 
         def get_client() -> httpx.AsyncClient:
-            return create_async_httpx_client(hass, alpn_protocols=SSL_ALPN_HTTP11_HTTP2)
+            http_client = create_async_httpx_client(
+                hass, alpn_protocols=SSL_ALPN_HTTP11_HTTP2
+            )
+            http_client.timeout = HTTP_TIMEOUT
+            return http_client
 
         franklinwh.HttpClientFactory.set_client_factory(get_client)
         client = franklinwh.Client(fetcher, gateway)
@@ -168,9 +187,19 @@ async def async_setup_platform(
                 _LOGGER.warning(
                     "Error getting data from FranklinWH - Invalid Body Returned %s", e
                 )
-            except httpx.ReadTimeout as e:
+            except httpx.TimeoutException as e:
                 _LOGGER.warning(
-                    "Timeout fetching data from FranklinWH: %s", e
+                    "Timeout fetching data from FranklinWH: %r", e
+                )
+            except httpx.HTTPError as e:
+                _LOGGER.warning("HTTP error fetching data from FranklinWH: %r", e)
+            except (AssertionError, KeyError, TypeError, ValueError) as e:
+                # Unexpected response bodies: non-200 codes (asserted in the
+                # library), missing fields, or invalid JSON.
+                _LOGGER.warning(
+                    "Unexpected response from FranklinWH: %s: %s",
+                    type(e).__name__,
+                    e,
                 )
             else:
                 if attempt > 0:
@@ -187,7 +216,17 @@ async def async_setup_platform(
         )
 
         if config["tolerate_stale_data"] and cache.is_populated():
-            return cache.data()
+            age = cache.age()
+            if age <= config["stale_data_max_age"]:
+                _LOGGER.info(
+                    "Using cached FranklinWH data from %d seconds ago",
+                    age.total_seconds(),
+                )
+                return cache.data()
+            _LOGGER.warning(
+                "Cached FranklinWH data is %d seconds old; marking unavailable",
+                age.total_seconds(),
+            )
 
         raise UpdateFailed(
             f"Failed to fetch data from FranklinWH after {max_retries} attempts."

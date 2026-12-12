@@ -63,6 +63,10 @@ last good data until it's able to fetch more, substantially smoothing out the
 graphs. However, if accuracy is more important to you than consistency, you
 should not enable that flag.
 
+Cached data is only used for `stale_data_max_age` (default 10 minutes, e.g.
+`stale_data_max_age: "00:05:00"`); after that the sensors become unavailable so
+a long outage is visible rather than showing frozen values.
+
 ### Smart Relays
 
 The integration can also manage smart relays, if you have them installed in your gateway. It is
